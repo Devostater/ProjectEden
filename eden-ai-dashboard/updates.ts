@@ -30,7 +30,7 @@ import { isOffline, onOfflineChange } from './offline';
 import { localAgentModel, localClaudeEnv, planClaudeEnv } from './localClaude';
 import { registerUpdateRoutes as mountUpdateRoutes } from './server/routes/updates';
 import { codexExecArgs, unrealAnswerStatus, unrealUpdate, type UnrealToolsStatus } from './unrealUpdate';
-import { codebaseAI, DEFAULT_PROOF_MINUTES, followCodebaseAI, notSignedIn, readSettings, restoreHubSettings, savedHubSettings, type CodebaseSettings } from './codebaseSettings';
+import { codebaseAI, DEFAULT_PROOF_MINUTES, followCodebaseAI, limitTakeover, notSignedIn, readSettings, restoreHubSettings, savedHubSettings, type CodebaseSettings } from './codebaseSettings';
 
 const APP_DIR = path.dirname(fileURLToPath(import.meta.url));
 const STORE = path.join(APP_DIR, '.eden-updates.json');
@@ -176,6 +176,7 @@ export interface UpdateJob {
   local?: boolean; // run Claude Code on a model on this PC (Ollama) instead of your Claude plan
   localModel?: string; // the model it ran on
   codex?: boolean;
+  codexTakeover?: boolean; // Codex took over because Claude's usage limit ran out
   allowUnrealChanges?: boolean;
   unrealTools?: UnrealToolsStatus;
   status: Status;
@@ -458,25 +459,55 @@ function looksLikeAcknowledgement(said?: string): boolean {
 }
 
 async function runAI(cb: Codebase, job: UpdateJob, appDir: string, extra = '') {
-  if (job.codex) return runAIOnce(cb, job, appDir, null, extra);
-  // On this PC when asked for, or when offline (Claude's servers can't be reached then).
-  let local = (job.local || isOffline()) && localAgentModel();
-  // Claude already reported its limit is used up: don't wait for it to fail again, go straight to the AI on this PC.
-  if (!local && providerUnavailable('anthropic') && localAgentModel()) {
-    local = localAgentModel();
-    job.log.push('Claude has hit its usage limit, so a different AI (on this PC) does this update');
-  }
-  try {
-    await runAIOnce(cb, job, appDir, local || null, extra);
-  } catch (err: any) {
-    // Claude's limit ran out part-way: carry on with the AI on this PC instead of failing the update.
-    if (!local && USAGE_LIMIT_ERROR.test(String(err?.message || ''))) recordFailure('anthropic', String(err.message)); // remember it, so nothing else asks Claude until it resets
-    const other = !local && USAGE_LIMIT_ERROR.test(String(err?.message || '')) && localAgentModel();
-    if (!other) throw err;
-    job.log.push('Claude hit its usage limit, so a different AI (on this PC) is taking over');
-    logActivity('info', `Claude hit its usage limit during a code update, so an AI on this PC (${other}) is finishing it.`);
+  if (job.codex && !job.codexTakeover) return runAIOnce(cb, job, appDir, null, extra);
+  // On this PC when asked for, or when offline (the AI companies' servers can't be reached then).
+  const local = (job.local || isOffline()) && localAgentModel();
+  if (local) return runAIOnce(cb, job, appDir, local, extra);
+
+  const takeOver = async (why: string, note: string, codexAllowed: boolean): Promise<boolean> => {
+    const localModel = localAgentModel();
+    const who = limitTakeover({ codex: codexAllowed && cliSignedIn('openai') && !providerUnavailable('openai'), local: localModel });
+    if (!who) return false;
+    const name = who === 'codex' ? 'Codex' : `an AI on this PC (${localModel})`;
+    job.log.push(`${why}, so ${name} is taking over`);
+    logActivity('info', `${why} during a code update, so ${name} is finishing it.`);
     save();
-    await runAIOnce(cb, job, appDir, other, extra);
+    if (who === 'local') {
+      delete job.codex;
+      delete job.codexTakeover;
+      await runAIOnce(cb, job, appDir, localModel, note);
+      return true;
+    }
+    job.codex = true;
+    job.codexTakeover = true;
+    try {
+      await runAIOnce(cb, job, appDir, null, note);
+    } catch (err: any) {
+      const message = String(err?.message || '');
+      if (!USAGE_LIMIT_ERROR.test(message)) throw err;
+      recordFailure('openai', message);
+      if (!(await takeOver('Codex hit its usage limit too', carryOn, false))) throw err;
+    }
+    return true;
+  };
+  const carryOn = [extra, 'Another AI started this and ran out of usage. Check the files for its unfinished edits and finish the request.'].filter(Boolean).join('\n\n');
+
+  // Claude already reported its limit is used up: don't wait for it to fail again.
+  if (job.codexTakeover || providerUnavailable('anthropic')) {
+    if (await takeOver(job.codexTakeover ? 'Claude is still out of usage' : 'Claude is unavailable or has hit its usage limit', extra, true)) return;
+  }
+  delete job.codex;
+  delete job.codexTakeover;
+  try {
+    await runAIOnce(cb, job, appDir, null, extra);
+  } catch (err: any) {
+    const message = String(err?.message || '');
+    if (!USAGE_LIMIT_ERROR.test(message)) throw err;
+    recordFailure('anthropic', message); // remember it, so nothing else asks Claude until it resets
+    if (!(await takeOver('Claude hit its usage limit', carryOn, true))) {
+      job.log.push('No other AI could take over: Codex is not available and no suitable AI is running on this PC');
+      throw err;
+    }
   }
 }
 
@@ -487,7 +518,8 @@ async function runAIOnce(cb: Codebase, job: UpdateJob, appDir: string, local: st
   }
   job.summary = undefined;
   job.lastAiMessage = undefined; // a fresh run (for example "Try again") starts without the old message
-  const unreal = job.codex ? await unrealUpdate(cb.unreal, job.allowUnrealChanges) : undefined;
+  // A takeover never gets the Unreal editor: the codebase was set to Claude, so the owner did not choose that.
+  const unreal = job.codex && !job.codexTakeover ? await unrealUpdate(cb.unreal, job.allowUnrealChanges) : undefined;
   job.unrealTools = unreal?.status;
   if (unreal?.status) {
     save();
@@ -791,6 +823,7 @@ async function process_(job: UpdateJob) {
     if (!cb) throw new Error('That codebase is not set up in the hub any more.');
     // The codebase's AI setting as it is now decides who does the work, also for an update that waited in the queue.
     followCodebaseAI(job, cb);
+    delete job.codexTakeover; // each start tries the codebase's own AI first
     if (job.codex && !cliSignedIn('openai')) throw new Error(notSignedIn('codex'));
     logActivity('work', `Code update started (${cb.name}): ${job.request.slice(0, 100)}`);
     job.log.push(`Making a separate copy of ${cb.name} to work on`);
