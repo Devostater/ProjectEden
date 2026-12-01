@@ -4,6 +4,7 @@ import { logActivity } from '../../activity';
 import type { createChatHistory } from './chats';
 import { knowledgeFor } from '../../knowledge';
 import { isOffline, localModelFor, localModels, kindFor, fitsNow } from '../../offline';
+import { refreshOllamaModels } from '../../extraAI';
 import { mayManage } from '../../permissions';
 import { stopProviderRetries, canTryRequestedModel, needsSpendingFallback, canUseWeb, generate, defaultModel, providerFor, fallbackModels, providerLabel } from '../../providers';
 import type { Agent } from '../../src/types/index';
@@ -58,6 +59,9 @@ export function registerConversationRoutes(
       const lead = agent.id === 'agent-synthesizer' || agent.id === 'agent-deputy' ? `\nThe team you can point the owner to: ${roster}. You cannot bring teammates into the chat yourself, so never offer to: tell the owner which @name to add to their next message.` : '';
       return `${agent.systemInstruction}${lead}\nYou are ${agent.name} (${agent.role}) in a chat with the studio owner and other AI teammates. Reply only as yourself, and never start your reply with a name or a label in brackets.\n${LIMITS}`;
     };
+
+    // Offline with an empty list: Ollama may have been closed or only just started, so look again (and start it) first.
+    if (isOffline() && !localModels().length) await refreshOllamaModels().catch(() => {});
 
     const runOne = async (agent?: Agent) => {
       const start = Date.now();

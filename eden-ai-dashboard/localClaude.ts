@@ -1,24 +1,41 @@
 // Claude Code running on a model on this PC, the same way `ollama launch claude` does it: Claude Code does
 // the work (reading, editing, tools) and Ollama answers in place of Anthropic's servers. Free, and works
 // offline. Used for code updates on this PC.
-import { DEFAULT_OLLAMA_URL } from './config.mjs';
+import { OLLAMA_URL } from './config.mjs';
 import { localModels, fitsNow } from './offline';
+import { refreshOllamaModels } from './extraAI';
 
-const OLLAMA = process.env.OLLAMA_HOST?.startsWith('http') ? process.env.OLLAMA_HOST : DEFAULT_OLLAMA_URL;
+function pickAgentModel(names: string[]): string | null {
+  return names.find((n) => /qwen2\.5-coder:7b/.test(n)) || names.find((n) => /gpt-oss:20b/.test(n)) || names.find((n) => /gpt-oss/.test(n)) || names.find((n) => /coder/.test(n)) || null;
+}
 
 // Best local model for agent work (it must be good at using tools): a coder model that fits, or gpt-oss-20b when memory allows.
 export function localAgentModel(): string | null {
   const names = localModels()
     .filter((id) => id.startsWith('x:ollama:') && fitsNow(id))
     .map((id) => id.replace('x:ollama:', ''));
-  return names.find((n) => /qwen2\.5-coder:7b/.test(n)) || names.find((n) => /gpt-oss:20b/.test(n)) || names.find((n) => /gpt-oss/.test(n)) || names.find((n) => /coder/.test(n)) || null;
+  return pickAgentModel(names);
+}
+
+export async function requireLocalAgentModel(): Promise<string> {
+  const cached = localAgentModel();
+  if (cached) return cached;
+  const { models, enabled } = await refreshOllamaModels().catch((error: Error) => {
+    const problem = error.name === 'TimeoutError' ? 'Ollama took more than 20 seconds to list its models.' : 'Could not get the model list from Ollama.';
+    throw new Error(`${problem} Check that Ollama is running on this PC.`);
+  });
+  const model = localAgentModel();
+  if (model) return model;
+  if (!enabled) throw new Error('Ollama is turned off in Account → Connections.');
+  if (!pickAgentModel(models)) throw new Error('Ollama has no model for code updates. Download a coder model such as qwen2.5-coder:7b.');
+  throw new Error('The Ollama models for code updates need more free memory on this PC. Close heavy programs or use a smaller coder model.');
 }
 
 // Environment for a `claude` process so it talks to Ollama instead of Anthropic.
 export function localClaudeEnv(model?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
-    ANTHROPIC_BASE_URL: OLLAMA,
+    ANTHROPIC_BASE_URL: OLLAMA_URL,
     ANTHROPIC_AUTH_TOKEN: 'ollama',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   };

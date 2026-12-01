@@ -58,7 +58,7 @@ function check() {
   state.handled = [...still, ...fresh.map((u) => u.provider)];
   if (fresh.length && !aiPaused()) {
     const what = fresh.map((u) => (usagePercent(u) >= 100 ? `${u.name} is used up` : `${u.name} is almost at its limit`));
-    setPaused(true, `Paused: ${list(what)}. Press Resume AI when you want the team to carry on.`);
+    setPaused(true, `Paused: ${list(what)}. Free-only Nexus rooms keep working. Press Resume AI when you want the team to carry on.`, true);
   }
   if (changed) save();
 }

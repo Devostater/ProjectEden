@@ -10,8 +10,10 @@
 //
 // Model ids look like "x:<provider id>:<model>", e.g. "x:ollama:qwen3.5:4b".
 // When one model hits its limit it is rested for a while and the next free one is used.
-import { DEFAULT_LM_STUDIO_URL, DEFAULT_OLLAMA_PORT, DEFAULT_OLLAMA_URL } from './config.mjs';
+import { DEFAULT_LM_STUDIO_URL, DEFAULT_OLLAMA_PORT, DEFAULT_OLLAMA_URL, OLLAMA_URL } from './config.mjs';
 import { jsonObject, jsonStore } from './jsonStore';
+import fs from 'fs';
+import { spawn } from 'child_process';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -21,6 +23,7 @@ import { isOffline, fitsNow } from './offline';
 import { tabletAIs, ensureTabletRoute } from './deviceHub';
 
 const FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '.eden-ai.json');
+const OLLAMA_LIST_TIMEOUT_MS = 20_000;
 
 export interface ExtraProvider {
   id: string;
@@ -68,10 +71,11 @@ const keyOf = (p: ExtraProvider) => p.apiKey || (p.keyFromEnv ? process.env[p.ke
 // Text-chat models only: skip speech, image, video, music, embeddings and live-audio models.
 const NOT_CHAT = /(tts|image|imagen|veo|lyria|embed|transcrib|whisper|audio|live|realtime|moderation|guard|rerank|ocr|vision-only|robotics|computer-use|nano-banana|deep-research|translate|aqa)/i;
 
-async function listModels(p: Pick<ExtraProvider, 'baseUrl' | 'modelFilter'> & { key: string }, timeout = 10000): Promise<string[]> {
+async function listModels(p: Pick<ExtraProvider, 'baseUrl' | 'modelFilter'> & { key: string }, timeout = 10000, redirect?: RequestRedirect): Promise<string[]> {
   const res = await fetch(`${p.baseUrl.replace(/\/+$/, '')}/models`, {
     headers: p.key ? { authorization: `Bearer ${p.key}` } : {},
     signal: AbortSignal.timeout(timeout),
+    redirect,
   });
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
   const data: any = await res.json();
@@ -86,6 +90,43 @@ function upsert(p: ExtraProvider) {
   const i = providers.findIndex((x) => x.id === p.id);
   if (i >= 0) providers[i] = { ...providers[i], ...p, enabled: providers[i].enabled, tested: providers[i].tested };
   else providers.push(p);
+}
+
+// Free mode must not depend on the owner remembering to start Ollama: when it is installed but nothing answers on
+// its port, start it hidden and wait until it does. Only for the default address on this PC.
+let ollamaStart: Promise<boolean> | null = null;
+function startOllama(): Promise<boolean> {
+  ollamaStart ??= (async () => {
+    const exe = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Ollama', 'ollama.exe');
+    if (process.platform !== 'win32' || OLLAMA_URL !== DEFAULT_OLLAMA_URL || !fs.existsSync(exe)) return false;
+    const child = spawn(exe, ['serve'], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', () => {});
+    child.unref();
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 500));
+      const up = await fetch(`${OLLAMA_URL}/api/version`, { signal: AbortSignal.timeout(2000) }).then((r) => r.ok, () => false);
+      if (up) return true;
+    }
+    return false;
+  })().finally(() => { ollamaStart = null; });
+  return ollamaStart;
+}
+const nothingThere = (error: any) => [error?.cause?.code, ...(error?.cause?.errors || []).map((e: any) => e?.code)].includes('ECONNREFUSED');
+async function listOllama(baseUrl: string, redirect?: RequestRedirect) {
+  const list = () => listModels({ baseUrl, key: '' }, OLLAMA_LIST_TIMEOUT_MS, redirect);
+  return list().catch(async (error) => {
+    if (nothingThere(error) && (await startOllama())) return list();
+    throw error;
+  });
+}
+
+// Refresh the hub's local Ollama list without scanning any other service or testing models.
+export async function refreshOllamaModels() {
+  const baseUrl = `${OLLAMA_URL}/v1`;
+  const models = await listOllama(baseUrl, 'error');
+  upsert({ id: 'ollama', name: 'Ollama (on this PC)', baseUrl, models, free: true, local: true, auto: true, enabled: true,
+    checkedAt: new Date().toISOString(), lastError: undefined });
+  return { models, enabled: providers.find((p) => p.id === 'ollama')?.enabled };
 }
 
 // Cloud services send { error: { message } }; Ollama sends { error: "text" }. Always give back { message }.
@@ -124,7 +165,7 @@ export async function scanExtraAIs(): Promise<{ found: string[] }> {
   const at = new Date().toISOString();
 
   const local: [string, string, string][] = [
-    ['ollama', 'Ollama (on this PC)', `${DEFAULT_OLLAMA_URL}/v1`],
+    ['ollama', 'Ollama (on this PC)', `${OLLAMA_URL}/v1`],
     ['lmstudio', 'LM Studio (on this PC)', `${DEFAULT_LM_STUDIO_URL}/v1`],
   ];
   for (const [id, name, baseUrl] of local) {
@@ -281,7 +322,7 @@ export async function discoverSpendingFallback() {
     id: 'ollama', name: 'Ollama', baseUrl: `${DEFAULT_OLLAMA_URL}/v1`,
     models: [], free: true, local: true, enabled: true,
   };
-  const models = await listModels({ baseUrl: provider.baseUrl, key: '' }, 4000);
+  const models = await listOllama(provider.baseUrl);
   return models.map((model) => ({
     id: extraModelId(provider.id, model),
     call: (req: ExtraRequest) => callExtraModel(extraModelId(provider.id, model), provider, model, req),
