@@ -1,4 +1,4 @@
-﻿// Unified multi-provider LLM layer: LYRA (your own local AI), Claude (Anthropic), Gemini (Google), OpenAI.
+// Unified multi-provider LLM layer: LYRA (your own local AI), Claude (Anthropic), Gemini (Google), OpenAI.
 // Every AI call in the server goes through generate(); the provider is picked from the model id.
 import { lyraUrl } from './config.mjs';
 import { ApiError, GoogleGenAI } from '@google/genai';
@@ -18,6 +18,7 @@ const localUsable = (id: string) => (localModels().includes(id) && fitsNow(id) ?
 import { auraInstalled, auraRunning, auraCliArgs, auraSystemNote, isAuraModel } from './aura';
 
 import { GROK } from './src/grok';
+import { limitResetsAt } from './src/updateFixes';
 
 export type ProviderId = 'lyra' | 'anthropic' | 'google' | 'openai' | 'extra' | 'grok';
 
@@ -537,7 +538,16 @@ const dailyLimit = (p: keyof typeof LIMIT_ENV) =>
   Math.max(1, parseInt(process.env[LIMIT_ENV[p]] || '', 10) || (p === 'lyra' || p === 'extra' ? 1000 : DEFAULT_DAILY_LIMIT));
 
 const quotaRejected = (message: string) => /usage limit|hit your .{0,20}limit|quota|rate.?limit|\b429\b|credit balance|resource_exhausted/i.test(message);
-const activeLimitNote = (u: DayUsage) => !!u.limitNote && Date.now() - (u.limitAt || 0) < LIMIT_RETRY_MS;
+// A note that says when the plan resets holds until then, and no longer. One without a time is retried after an hour.
+export function limitNoteActive(u: { limitNote?: string; limitAt?: number }, now = Date.now()) {
+  if (!u.limitNote) return false;
+  const at = u.limitAt || 0;
+  const said = /\bresets?\s/i.test(u.limitNote) ? limitResetsAt(u.limitNote, new Date(at).toISOString()) : 0;
+  // limitResetsAt answers "5 hours later" when it cannot read the time: that is a guess, so use the hour instead.
+  const until = said && said !== at + 5 * 3_600_000 ? said : at + LIMIT_RETRY_MS;
+  return now < until;
+}
+const activeLimitNote = (u: DayUsage) => limitNoteActive(u);
 const PLAN_USAGE_MAX_AGE = 60 * 60 * 1000;
 
 type PaidProvider = 'anthropic' | 'openai' | 'google';
