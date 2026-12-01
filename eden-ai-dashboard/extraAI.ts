@@ -112,6 +112,14 @@ function startOllama(): Promise<boolean> {
   return ollamaStart;
 }
 const nothingThere = (error: any) => [error?.cause?.code, ...(error?.cause?.errors || []).map((e: any) => e?.code)].includes('ECONNREFUSED');
+// Before work that needs Ollama: a remembered model list does not mean it is still running.
+export async function ensureOllama(): Promise<void> {
+  try {
+    await fetch(`${OLLAMA_URL}/api/version`, { signal: AbortSignal.timeout(5000) });
+  } catch (error) {
+    if (nothingThere(error) && !(await startOllama())) throw new Error('Ollama is closed and could not be started. Start Ollama on this PC, then try again.');
+  }
+}
 async function listOllama(baseUrl: string, redirect?: RequestRedirect) {
   const list = () => listModels({ baseUrl, key: '' }, OLLAMA_LIST_TIMEOUT_MS, redirect);
   return list().catch(async (error) => {
@@ -363,7 +371,10 @@ async function callExtraModel(id: string, provider: ExtraProvider, model: string
       body,
       signal: AbortSignal.timeout(provider.local || provider.device ? 10 * 60 * 1000 : 3 * 60 * 1000),
     });
-    res = await send();
+    res = await send().catch(async (error) => {
+      if (provider.local && isOllama && nothingThere(error) && (await startOllama())) return send();
+      throw error;
+    });
     // A model on this PC often fails the first time while it is still loading into memory. Give it one more go.
     // Not for a big model when memory has run out: a second try only fails the same way and makes the owner wait longer.
     if (res.status >= 500 && (provider.local || provider.device) && !(provider.local && !fitsNow(id))) {

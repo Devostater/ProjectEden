@@ -28,6 +28,7 @@ import { cliSignedIn, providerUnavailable, recordFailure } from './providers';
 import { pcBusy, onBusyChange } from './busy';
 import { isOffline, onOfflineChange } from './offline';
 import { LOCAL_CLAUDE_ARGS, localAgentModel, localClaudeEnv, planClaudeEnv, requireLocalAgentModel } from './localClaude';
+import { ensureOllama } from './extraAI';
 import { parseLocalCalls, runLocalEdits, stopLocalEdits } from './localEdits';
 import { registerUpdateRoutes as mountUpdateRoutes } from './server/routes/updates';
 import { codexExecArgs, unrealAnswerStatus, unrealUpdate, type UnrealToolsStatus } from './unrealUpdate';
@@ -508,6 +509,7 @@ async function runAI(cb: Codebase, job: UpdateJob, appDir: string, extra = '', b
 }
 async function runAIOnce(cb: Codebase, job: UpdateJob, appDir: string, local: string | null, extra = '') {
   if (local) {
+    await ensureOllama();
     job.localModel = local;
     job.log.push(`Running on this PC (${local})`);
   }

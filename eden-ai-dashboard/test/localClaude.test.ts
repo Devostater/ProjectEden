@@ -36,6 +36,9 @@ test('empty local agent list refreshes only Ollama once and explains unavailable
     if (unreachable) throw new Error('Fake Ollama is closed.');
     return Response.json({ data: models.map((id) => ({ id })) });
   });
+  const listing = globalThis.fetch; // "is Ollama up?" checks are answered apart from the counted list requests
+  globalThis.fetch = ((url: string, init: RequestInit) => url === `${OLLAMA_URL}/api/version` ? Promise.resolve(Response.json({})) : listing(url, init)) as typeof fetch;
+  t.after(() => fetches.mock.restore());
   const { discoverSpendingFallback, refreshOllamaModels } = await import('../extraAI');
   const { localAgentModel, requireLocalAgentModel } = await import('../localClaude');
   assert.equal(localAgentModel(), null);
