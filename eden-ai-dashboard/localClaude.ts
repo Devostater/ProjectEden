@@ -31,6 +31,10 @@ export async function requireLocalAgentModel(): Promise<string> {
   throw new Error('The Ollama models for code updates need more free memory on this PC. Close heavy programs or use a smaller coder model.');
 }
 
+// A model on this PC gets the file tools and nothing else. Your connectors, MCP servers, plugins and skills must not be
+// reachable by it, and their descriptions fill its small memory so it never sees the request.
+export const LOCAL_CLAUDE_ARGS = ['--strict-mcp-config', '--setting-sources', 'project', '--disable-slash-commands'];
+
 // Environment for a `claude` process so it talks to Ollama instead of Anthropic.
 export function localClaudeEnv(model?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
@@ -38,6 +42,7 @@ export function localClaudeEnv(model?: string): NodeJS.ProcessEnv {
     ANTHROPIC_BASE_URL: OLLAMA_URL,
     ANTHROPIC_AUTH_TOKEN: 'ollama',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    ENABLE_CLAUDEAI_MCP_SERVERS: 'false',
   };
   // Removed, not blanked: a set-but-empty key still makes Claude Code warn and skip your claude.ai login.
   delete env.ANTHROPIC_API_KEY;
