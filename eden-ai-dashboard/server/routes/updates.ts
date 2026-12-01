@@ -60,7 +60,8 @@ export function registerUpdateRoutes(app: Express, services: UpdateRouteServices
           ? proofIssue({ proof: cb?.proof, job: rest, head: cb?.proof ? headNow(cb) : undefined })
             || (rest.proofRunning ? 'The proof is still running.' : undefined)
           : undefined;
-        return { ...rest, hasDiff: !!diff, hasRestorePoint: !!restore, codebaseName: cb?.name || rest.codebaseId, proofIssue: issue };
+        return { ...rest, hasDiff: !!diff, hasRestorePoint: !!restore, codebaseName: cb?.name || rest.codebaseId, proofIssue: issue,
+          canStopTypedEdits: services.canStopTypedEdits(rest) };
       }),
       codebases: codebases.map((c) => {
         const ok = fs.existsSync(c.dir);
@@ -144,6 +145,15 @@ export function registerUpdateRoutes(app: Express, services: UpdateRouteServices
     if (denied) return res.status(403).json({ error: denied });
     const job = jobs.find((j) => j.id === req.params.id);
     if (!job || !stopProof(job)) return res.status(400).json({ error: 'There is no proof running for this update.' });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/updates/:id/stop', (req, res) => {
+    const denied = guard(req);
+    if (denied) return res.status(403).json({ error: denied });
+    const job = jobs.find((j) => j.id === req.params.id);
+    if (!job) return res.status(404).json({ error: 'Update not found.' });
+    if (!services.stopTypedEdits(job)) return res.status(409).json({ error: 'This update is no longer running typed edits.' });
     res.json({ ok: true });
   });
 

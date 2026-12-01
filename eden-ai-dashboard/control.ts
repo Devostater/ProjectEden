@@ -14,10 +14,13 @@ const FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '.eden-cont
 let paused = false;
 // True while the pause was put on by a running code update (not by you). Only then is it lifted by itself.
 let heldForUpdate = false;
+// True when EDEN paused by itself because a plan is used up. Free work may go on; a pause you set stops everything.
+let forUsage = false;
 try {
   const saved = JSON.parse(fs.readFileSync(FILE, 'utf-8'));
   paused = !!saved.paused;
   heldForUpdate = paused && !!saved.heldForUpdate;
+  forUsage = paused && !!saved.forUsage;
 } catch (err: any) {
   fileProblem('load the Pause AI setting', err);
 }
@@ -25,11 +28,12 @@ try {
 const listeners: Array<(paused: boolean) => void> = [];
 
 export const aiPaused = () => paused;
+export const pausedForUsage = () => paused && forUsage;
 
 // Pause or resume from code (e.g. when the main server moves to another device).
 const saveControl = () => {
   try {
-    fs.writeFileSync(FILE, JSON.stringify({ paused, heldForUpdate }), 'utf-8');
+    fs.writeFileSync(FILE, JSON.stringify({ paused, heldForUpdate, forUsage }), 'utf-8');
   } catch (err: any) {
     fileProblem('save the Pause AI setting', err);
   }
@@ -60,12 +64,13 @@ export function holdForApply() {
 if (heldForUpdate) releaseLater();
 export const pausedForUpdate = () => heldForUpdate;
 
-export function setPaused(next: boolean, note?: string) {
+export function setPaused(next: boolean, note?: string, usage = false) {
   if (next === paused) return;
   paused = next;
+  forUsage = next && usage;
   if (!paused) heldForUpdate = false;
   try {
-    fs.writeFileSync(FILE, JSON.stringify({ paused, heldForUpdate }), 'utf-8');
+    fs.writeFileSync(FILE, JSON.stringify({ paused, heldForUpdate, forUsage }), 'utf-8');
   } catch (err: any) {
     fileProblem('save the Pause AI setting', err);
   }
@@ -81,8 +86,9 @@ export function registerControlRoutes(app: Express, runningCount: () => { cards:
 
   app.post('/api/ai/pause', (req, res) => {
     const next = !!req.body?.paused;
-    if (next !== paused || heldForUpdate) {
+    if (next !== paused || heldForUpdate || forUsage) {
       paused = next;
+      forUsage = false;
       heldForUpdate = false; // your choice now: a finishing update won't undo it
       saveControl();
       logActivity(paused ? 'info' : 'done', paused ? 'AI paused: discussions stopped and no new card work will start.' : 'AI resumed.');

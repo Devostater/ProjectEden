@@ -27,7 +27,8 @@ import { runReleaseGate, type UpdateCheck } from './updateReleaseGate';
 import { cliSignedIn, providerUnavailable, recordFailure } from './providers';
 import { pcBusy, onBusyChange } from './busy';
 import { isOffline, onOfflineChange } from './offline';
-import { localAgentModel, localClaudeEnv, planClaudeEnv } from './localClaude';
+import { LOCAL_CLAUDE_ARGS, localAgentModel, localClaudeEnv, planClaudeEnv, requireLocalAgentModel } from './localClaude';
+import { parseLocalCalls, runLocalEdits, stopLocalEdits } from './localEdits';
 import { registerUpdateRoutes as mountUpdateRoutes } from './server/routes/updates';
 import { codexExecArgs, unrealAnswerStatus, unrealUpdate, type UnrealToolsStatus } from './unrealUpdate';
 import { codebaseAI, DEFAULT_PROOF_MINUTES, followCodebaseAI, limitTakeover, notSignedIn, readSettings, restoreHubSettings, savedHubSettings, type CodebaseSettings } from './codebaseSettings';
@@ -458,59 +459,53 @@ function looksLikeAcknowledgement(said?: string): boolean {
   return !namesFile && !givesReason;
 }
 
-async function runAI(cb: Codebase, job: UpdateJob, appDir: string, extra = '') {
+async function runAI(cb: Codebase, job: UpdateJob, appDir: string, extra = '', beforeLocalFallback?: () => void) {
   if (job.codex && !job.codexTakeover) return runAIOnce(cb, job, appDir, null, extra);
-  // On this PC when asked for, or when offline (the AI companies' servers can't be reached then).
-  const local = (job.local || isOffline()) && localAgentModel();
-  if (local) return runAIOnce(cb, job, appDir, local, extra);
+  // On this PC when asked for, or when offline (the AI companies' servers can't be reached then). Never Codex.
+  if (job.local || isOffline()) return runAIOnce(cb, job, appDir, await requireLocalAgentModel(), extra);
 
-  const takeOver = async (why: string, note: string, codexAllowed: boolean): Promise<boolean> => {
-    const localModel = localAgentModel();
-    const who = limitTakeover({ codex: codexAllowed && cliSignedIn('openai') && !providerUnavailable('openai'), local: localModel });
-    if (!who) return false;
-    const name = who === 'codex' ? 'Codex' : `an AI on this PC (${localModel})`;
+  const carryOn = [extra, 'Another AI started this and ran out of usage. Check the files for its unfinished edits and finish the request.'].filter(Boolean).join('\n\n');
+  const takeOver = async (why: string, note: string, codexAllowed: boolean): ReturnType<typeof runAIOnce> => {
+    const codex = limitTakeover({ codex: codexAllowed && cliSignedIn('openai') && !providerUnavailable('openai'), local: null }) === 'codex';
+    const localModel = codex ? null : await requireLocalAgentModel().catch((error: Error) => {
+      throw new Error(`${why}. ${error.message}`);
+    });
+    const name = codex ? 'Codex' : `a different AI on this PC (${localModel})`;
     job.log.push(`${why}, so ${name} is taking over`);
     logActivity('info', `${why} during a code update, so ${name} is finishing it.`);
-    save();
-    if (who === 'local') {
+    if (codex) {
+      job.codex = true;
+      job.codexTakeover = true;
+    } else {
       delete job.codex;
       delete job.codexTakeover;
-      await runAIOnce(cb, job, appDir, localModel, note);
-      return true;
     }
-    job.codex = true;
-    job.codexTakeover = true;
+    save();
+    if (localModel) {
+      beforeLocalFallback?.();
+      return runAIOnce(cb, job, appDir, localModel, note);
+    }
     try {
-      await runAIOnce(cb, job, appDir, null, note);
+      return await runAIOnce(cb, job, appDir, null, note);
     } catch (err: any) {
       const message = String(err?.message || '');
       if (!USAGE_LIMIT_ERROR.test(message)) throw err;
       recordFailure('openai', message);
-      if (!(await takeOver('Codex hit its usage limit too', carryOn, false))) throw err;
+      return takeOver('Claude has hit its usage limit and Codex hit its usage limit too', carryOn, false);
     }
-    return true;
   };
-  const carryOn = [extra, 'Another AI started this and ran out of usage. Check the files for its unfinished edits and finish the request.'].filter(Boolean).join('\n\n');
 
   // Claude already reported its limit is used up: don't wait for it to fail again.
-  if (job.codexTakeover || providerUnavailable('anthropic')) {
-    if (await takeOver(job.codexTakeover ? 'Claude is still out of usage' : 'Claude is unavailable or has hit its usage limit', extra, true)) return;
-  }
-  delete job.codex;
-  delete job.codexTakeover;
+  if (job.codexTakeover || providerUnavailable('anthropic')) return takeOver('Claude has hit its usage limit', extra, true);
   try {
-    await runAIOnce(cb, job, appDir, null, extra);
+    return await runAIOnce(cb, job, appDir, null, extra);
   } catch (err: any) {
     const message = String(err?.message || '');
     if (!USAGE_LIMIT_ERROR.test(message)) throw err;
     recordFailure('anthropic', message); // remember it, so nothing else asks Claude until it resets
-    if (!(await takeOver('Claude hit its usage limit', carryOn, true))) {
-      job.log.push('No other AI could take over: Codex is not available and no suitable AI is running on this PC');
-      throw err;
-    }
+    return takeOver('Claude has hit its usage limit', carryOn, true);
   }
 }
-
 async function runAIOnce(cb: Codebase, job: UpdateJob, appDir: string, local: string | null, extra = '') {
   if (local) {
     job.localModel = local;
@@ -524,8 +519,12 @@ async function runAIOnce(cb: Codebase, job: UpdateJob, appDir: string, local: st
   if (unreal?.status) {
     save();
   }
-  const claudeArgs = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--tools', 'Read,Edit,Write,Glob,Grep', '--model', local ? 'sonnet' : 'claude-sonnet-5-5'];
+  const claudeArgs = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--tools', 'Read,Edit,Write,Glob,Grep', '--model', local ? 'sonnet' : 'claude-sonnet-5-5', ...(local ? LOCAL_CLAUDE_ARGS : [])];
   const codexArgs = codexExecArgs(unreal?.args);
+  const rules = `${updateRules(cb)}${houseRules(appDir)}${unreal?.prompt ? `\n\n${unreal.prompt}` : ''}`;
+  const request = `The owner's request:\n${job.request}${extra ? `\n\n${extra}` : ''}`;
+  const deadline = Date.now() + TIMEOUT_MS;
+  let lastText = '';
   await new Promise<void>((resolve, reject) => {
     const child = job.codex
       ? process.platform === 'win32'
@@ -538,7 +537,7 @@ async function runAIOnce(cb: Codebase, job: UpdateJob, appDir: string, local: st
       stopProcessTree(child); // the AI is a child of the shell: ending only the shell would leave it working
       reject(new Error('The AI took longer than 20 minutes and was stopped.'));
     }, TIMEOUT_MS);
-    child.stdout.on('data', (d) => {
+    child.stdout.setEncoding('utf8').on('data', (d) => {
       buffer += d.toString();
       let nl: number;
       while ((nl = buffer.indexOf('\n')) >= 0) {
@@ -561,7 +560,10 @@ async function runAIOnce(cb: Codebase, job: UpdateJob, appDir: string, local: st
               .map((part: any) => part.text)
               .join('\n')
               .trim();
-            if (said) job.lastAiMessage = said.length > 400 ? `${said.slice(0, 400).trim()}…` : said;
+            if (said) {
+              if (local) lastText = said;
+              job.lastAiMessage = said.length > 400 ? `${said.slice(0, 400).trim()}…` : said;
+            }
             if (job.log.length > 300) job.log.splice(0, job.log.length - 300);
             save();
           } else if (ev.type === 'result') {
@@ -583,8 +585,9 @@ async function runAIOnce(cb: Codebase, job: UpdateJob, appDir: string, local: st
       else reject(new Error(errText.trim().split('\n').slice(-2).join(' ') || `${job.codex ? 'Codex' : 'Claude Code'} exited with ${code}`));
     });
     child.stdin.on('error', () => {}); // The process may exit before it reads the prompt.
-    child.stdin.end(`${updateRules(cb)}${houseRules(appDir)}${unreal?.prompt ? `\n\n${unreal.prompt}` : ''}\n\nThe owner's request:\n${job.request}${extra ? `\n\n${extra}` : ''}`);
+    child.stdin.end(`${rules}\n\n${request}`);
   });
+  if (local) return { model: local, rules, request, deadline, firstReply: job.summary || lastText };
 }
 
 function readChange(cb: Codebase, job: UpdateJob, dir: string) {
@@ -719,11 +722,20 @@ let onApplied: (job: UpdateJob, cb: Codebase) => void = () => {};
 
 const proofChildren = new Map<string, ChildProcess>();
 const proofStops = new Set<string>();
+const typedEditRuns = new Map<string, AbortController>();
 // A proof can be a long build. When the hub closes (restart, stop) it ends the proof too: left alone it would
 // keep building in a copy that the next start clears away. The update then says the hub restarted.
 process.once('exit', () => {
   for (const child of proofChildren.values()) stopProcessTree(child, { wait: true });
+  for (const controller of typedEditRuns.values()) stopLocalEdits(controller);
 });
+
+function stopTypedEdits(job: UpdateJob) {
+  const controller = typedEditRuns.get(job.id);
+  if (!controller) return false;
+  stopLocalEdits(controller);
+  return true;
+}
 
 function markProofRunning(job: UpdateJob) {
   job.proofRunning = true;
@@ -861,18 +873,41 @@ async function process_(job: UpdateJob) {
         if (changed.length) throw new Error(`${realFolderChangedMessage(cb.name, cb.dir, changed)}${job.lastAiMessage ? ` The AI said: "${job.lastAiMessage}"` : ''}`);
       };
       if (job.codex && !cliSignedIn('openai')) throw new Error(notSignedIn('codex'));
-      await runAI(cb, job, copy.appDir);
-      readChange(cb, job, copy.dir);
-      mustHaveStayedInTheCopy();
+      let usedTypedEdits = false;
+      const runInCopy = async (extra?: string) => {
+        let beforeLocal = '';
+        const local = await runAI(cb, job, copy.appDir, extra, () => {
+          // Claude can leave part of a patch behind before hitting its limit.
+          readChange(cb, job, copy.dir);
+          beforeLocal = job.diff ?? '';
+        });
+        readChange(cb, job, copy.dir);
+        mustHaveStayedInTheCopy();
+        if (!local || job.diff !== beforeLocal || usedTypedEdits) return;
+        const calls = parseLocalCalls(local.firstReply);
+        if (!calls.length) return;
+        usedTypedEdits = true;
+        const controller = new AbortController();
+        typedEditRuns.set(job.id, controller);
+        job.log.push('The AI on this PC typed its edits, so EDEN is making them in the copy');
+        save();
+        try {
+          job.summary = await runLocalEdits({ ...local, appDir: copy.appDir, protect: cb.protect, calls, signal: controller.signal });
+          job.lastAiMessage = job.summary.slice(0, 400) || undefined;
+        } finally {
+          typedEditRuns.delete(job.id);
+        }
+        readChange(cb, job, copy.dir);
+        mustHaveStayedInTheCopy();
+      };
+      await runInCopy();
       let answerStatus = unrealAnswerStatus(job);
-      if (!answerStatus && !job.files?.length && !job.allowUnrealChanges && looksLikeAcknowledgement(job.lastAiMessage)) {
+      if (!answerStatus && !job.files?.length && !usedTypedEdits && !job.allowUnrealChanges && looksLikeAcknowledgement(job.lastAiMessage)) {
         // The AI only said "Understood" or made a plan: run it once more, telling it to edit the files this time.
         job.log.push('The AI replied without changing anything, so it is being asked once more to make the change');
         save();
         if (job.codex && !cliSignedIn('openai')) throw new Error(notSignedIn('codex'));
-        await runAI(cb, job, copy.appDir, MAKE_CHANGE_NOW);
-        readChange(cb, job, copy.dir);
-        mustHaveStayedInTheCopy();
+        await runInCopy(MAKE_CHANGE_NOW);
         answerStatus = unrealAnswerStatus(job);
         if (!answerStatus && !job.files?.length) throw new Error(NO_CHANGE_MESSAGE); // the raw AI text is left out on purpose
       }
@@ -932,7 +967,7 @@ function startNext() {
   const next = jobs.find((j) => j.status === 'queued');
   if (!next) return;
   // PC busy mode: queued updates wait until the PC has room (they start by themselves then).
-  const needsInternet = isOffline() && !localAgentModel();
+  const needsInternet = isOffline() && !next.local && !localAgentModel();
   if (pcBusy() || needsInternet) {
     if (!waitingForRoom) logActivity('info', needsInternet ? 'Code updates are waiting for the internet (no AI on this PC can do them).' : 'Code updates are waiting: the PC is busy right now.');
     waitingForRoom = true;
@@ -1111,8 +1146,7 @@ export function requestCodeUpdate(codebaseId: string, request: string, cardId?: 
   // Uses the saved sign-in check (it refreshes itself every so often) so adding to the queue is quick and never freezes the hub.
   const codex = codebaseAI(cb) === 'codex';
   if (codex && !cliSignedIn('openai')) throw new Error(notSignedIn('codex'));
-  if (!codex && local && !localAgentModel()) throw new Error('No AI on this PC can do code updates yet. Start Ollama (gpt-oss-20b or a coder model).');
-  if (!codex && !local && !isOffline() && !cliSignedIn('anthropic')) throw new Error(notSignedIn('claude'));
+  if (!codex && !local && !isOffline() && !providerUnavailable('anthropic') && !cliSignedIn('anthropic')) throw new Error(notSignedIn('claude'));
   // If another update is running, this one waits in the queue.
   const job: UpdateJob = { id: `upd-${Date.now().toString(36)}`, codebaseId: cb.id, request, cardId, local: local || undefined, status: 'queued', createdAt: now(), log: [] };
   if (codex) {
@@ -1430,6 +1464,7 @@ function updateRouteServices() {
   return {
     jobs, codebases, findCodebase, uncommittedNow, runBackup, requestCodeUpdate, addCodebase, setCodebaseSettings,
     currentHead, headNow: (cb: Codebase) => headNow(cb), packageNow: (cb: Codebase) => packageNow(cb), startProofAgain, stopProof,
+    canStopTypedEdits: (job: UpdateJob) => typedEditRuns.has(job.id), stopTypedEdits,
     save, startRetry, git, repoRoot, patchPaths, saveRestorePoint, applyPatch, recheckAfter, restoreFromPoint, now,
     ideaSet, generateIdeas, saveIdeas, findSameUpdate,
     get lastBackup() { return lastBackup; },
@@ -1447,4 +1482,4 @@ function updateRouteServices() {
 
 export type UpdateRouteServices = ReturnType<typeof updateRouteServices>;
 
-export const __codeUpdatesTest = { makeCopy, removeCopy, readChange, runCheck, runTests, findCodebase, repoRoot };
+export const __codeUpdatesTest = { makeCopy, removeCopy, readChange, runAI, runCheck, runTests, findCodebase, repoRoot };
