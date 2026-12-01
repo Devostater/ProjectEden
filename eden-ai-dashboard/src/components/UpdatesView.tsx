@@ -55,6 +55,7 @@ interface Job {
   retriedAs?: string; // "Try again" was pressed: the newer update that took its place
   autoRetry?: boolean; // the hub re-made it by itself because the earlier one no longer fit (only done once)
   local?: boolean; // ran on an AI on this PC instead of your Claude plan
+  canStopTypedEdits?: boolean;
 }
 
 const resultBox = (ok: boolean) => `flex items-start gap-2 rounded-lg px-3 py-2 text-sm ${ok ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200' : 'bg-red-50 text-red-800 dark:bg-red-950/40 dark:text-red-200'}`;
@@ -341,7 +342,7 @@ export const UpdatesView: React.FC = () => {
     }
   };
 
-  const act = async (job: Job, action: 'apply' | 'undo' | 'discard' | 'proof' | 'proof/stop', overrideChecks = false) => {
+  const act = async (job: Job, action: 'apply' | 'undo' | 'discard' | 'proof' | 'proof/stop' | 'stop', overrideChecks = false) => {
     setError('');
     setNote('');
     setActing(job.id);
@@ -780,6 +781,9 @@ export const UpdatesView: React.FC = () => {
                     </ul>
                   )}
 
+                  {job.canStopTypedEdits && (
+                    <button className={ui.btn} disabled={acting === job.id} onClick={() => act(job, 'stop')}>Stop this update</button>
+                  )}
                   {job.error && <p className="text-sm text-red-600 dark:text-red-400">{job.error}</p>}
 
                   {fix && (

@@ -27,7 +27,8 @@ import { runReleaseGate, type UpdateCheck } from './updateReleaseGate';
 import { cliSignedIn, providerUnavailable, recordFailure } from './providers';
 import { pcBusy, onBusyChange } from './busy';
 import { isOffline, onOfflineChange } from './offline';
-import { localAgentModel, localClaudeEnv, planClaudeEnv } from './localClaude';
+import { localAgentModel, localClaudeEnv, planClaudeEnv, requireLocalAgentModel } from './localClaude';
+import { parseLocalCalls, runLocalEdits, stopLocalEdits } from './localEdits';
 import { registerUpdateRoutes as mountUpdateRoutes } from './server/routes/updates';
 import { codexExecArgs, unrealAnswerStatus, unrealUpdate, type UnrealToolsStatus } from './unrealUpdate';
 import { codebaseAI, DEFAULT_PROOF_MINUTES, followCodebaseAI, notSignedIn, readSettings, restoreHubSettings, savedHubSettings, type CodebaseSettings } from './codebaseSettings';
@@ -457,28 +458,33 @@ function looksLikeAcknowledgement(said?: string): boolean {
   return !namesFile && !givesReason;
 }
 
-async function runAI(cb: Codebase, job: UpdateJob, appDir: string, extra = '') {
+async function runAI(cb: Codebase, job: UpdateJob, appDir: string, extra = '', beforeLocalFallback?: () => void) {
   if (job.codex) return runAIOnce(cb, job, appDir, null, extra);
   // On this PC when asked for, or when offline (Claude's servers can't be reached then).
-  let local = (job.local || isOffline()) && localAgentModel();
+  let local = job.local || isOffline() ? await requireLocalAgentModel() : null;
   // Claude already reported its limit is used up: don't wait for it to fail again, go straight to the AI on this PC.
-  if (!local && providerUnavailable('anthropic') && localAgentModel()) {
-    local = localAgentModel();
+  if (!local && providerUnavailable('anthropic')) {
+    local = await modelAfterClaudeLimit();
     job.log.push('Claude has hit its usage limit, so a different AI (on this PC) does this update');
   }
   try {
-    await runAIOnce(cb, job, appDir, local || null, extra);
+    return await runAIOnce(cb, job, appDir, local, extra);
   } catch (err: any) {
     // Claude's limit ran out part-way: carry on with the AI on this PC instead of failing the update.
-    if (!local && USAGE_LIMIT_ERROR.test(String(err?.message || ''))) recordFailure('anthropic', String(err.message)); // remember it, so nothing else asks Claude until it resets
-    const other = !local && USAGE_LIMIT_ERROR.test(String(err?.message || '')) && localAgentModel();
-    if (!other) throw err;
+    if (local || !USAGE_LIMIT_ERROR.test(String(err?.message || ''))) throw err;
+    recordFailure('anthropic', String(err.message)); // remember it, so nothing else asks Claude until it resets
+    const other = await modelAfterClaudeLimit();
     job.log.push('Claude hit its usage limit, so a different AI (on this PC) is taking over');
     logActivity('info', `Claude hit its usage limit during a code update, so an AI on this PC (${other}) is finishing it.`);
     save();
-    await runAIOnce(cb, job, appDir, other, extra);
+    beforeLocalFallback?.();
+    return runAIOnce(cb, job, appDir, other, extra);
   }
 }
+
+const modelAfterClaudeLimit = () => requireLocalAgentModel().catch((error: Error) => {
+  throw new Error(`Claude has hit its usage limit. ${error.message}`);
+});
 
 async function runAIOnce(cb: Codebase, job: UpdateJob, appDir: string, local: string | null, extra = '') {
   if (local) {
@@ -494,6 +500,10 @@ async function runAIOnce(cb: Codebase, job: UpdateJob, appDir: string, local: st
   }
   const claudeArgs = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--tools', 'Read,Edit,Write,Glob,Grep', '--model', local ? 'sonnet' : 'claude-sonnet-5-5'];
   const codexArgs = codexExecArgs(unreal?.args);
+  const rules = `${updateRules(cb)}${houseRules(appDir)}${unreal?.prompt ? `\n\n${unreal.prompt}` : ''}`;
+  const request = `The owner's request:\n${job.request}${extra ? `\n\n${extra}` : ''}`;
+  const deadline = Date.now() + TIMEOUT_MS;
+  let lastText = '';
   await new Promise<void>((resolve, reject) => {
     const child = job.codex
       ? process.platform === 'win32'
@@ -506,7 +516,7 @@ async function runAIOnce(cb: Codebase, job: UpdateJob, appDir: string, local: st
       stopProcessTree(child); // the AI is a child of the shell: ending only the shell would leave it working
       reject(new Error('The AI took longer than 20 minutes and was stopped.'));
     }, TIMEOUT_MS);
-    child.stdout.on('data', (d) => {
+    child.stdout.setEncoding('utf8').on('data', (d) => {
       buffer += d.toString();
       let nl: number;
       while ((nl = buffer.indexOf('\n')) >= 0) {
@@ -529,7 +539,10 @@ async function runAIOnce(cb: Codebase, job: UpdateJob, appDir: string, local: st
               .map((part: any) => part.text)
               .join('\n')
               .trim();
-            if (said) job.lastAiMessage = said.length > 400 ? `${said.slice(0, 400).trim()}…` : said;
+            if (said) {
+              if (local) lastText = said;
+              job.lastAiMessage = said.length > 400 ? `${said.slice(0, 400).trim()}…` : said;
+            }
             if (job.log.length > 300) job.log.splice(0, job.log.length - 300);
             save();
           } else if (ev.type === 'result') {
@@ -551,8 +564,9 @@ async function runAIOnce(cb: Codebase, job: UpdateJob, appDir: string, local: st
       else reject(new Error(errText.trim().split('\n').slice(-2).join(' ') || `${job.codex ? 'Codex' : 'Claude Code'} exited with ${code}`));
     });
     child.stdin.on('error', () => {}); // The process may exit before it reads the prompt.
-    child.stdin.end(`${updateRules(cb)}${houseRules(appDir)}${unreal?.prompt ? `\n\n${unreal.prompt}` : ''}\n\nThe owner's request:\n${job.request}${extra ? `\n\n${extra}` : ''}`);
+    child.stdin.end(`${rules}\n\n${request}`);
   });
+  if (local) return { model: local, rules, request, deadline, firstReply: job.summary || lastText };
 }
 
 function readChange(cb: Codebase, job: UpdateJob, dir: string) {
@@ -687,11 +701,20 @@ let onApplied: (job: UpdateJob, cb: Codebase) => void = () => {};
 
 const proofChildren = new Map<string, ChildProcess>();
 const proofStops = new Set<string>();
+const typedEditRuns = new Map<string, AbortController>();
 // A proof can be a long build. When the hub closes (restart, stop) it ends the proof too: left alone it would
 // keep building in a copy that the next start clears away. The update then says the hub restarted.
 process.once('exit', () => {
   for (const child of proofChildren.values()) stopProcessTree(child, { wait: true });
+  for (const controller of typedEditRuns.values()) stopLocalEdits(controller);
 });
+
+function stopTypedEdits(job: UpdateJob) {
+  const controller = typedEditRuns.get(job.id);
+  if (!controller) return false;
+  stopLocalEdits(controller);
+  return true;
+}
 
 function markProofRunning(job: UpdateJob) {
   job.proofRunning = true;
@@ -828,18 +851,41 @@ async function process_(job: UpdateJob) {
         if (changed.length) throw new Error(`${realFolderChangedMessage(cb.name, cb.dir, changed)}${job.lastAiMessage ? ` The AI said: "${job.lastAiMessage}"` : ''}`);
       };
       if (job.codex && !cliSignedIn('openai')) throw new Error(notSignedIn('codex'));
-      await runAI(cb, job, copy.appDir);
-      readChange(cb, job, copy.dir);
-      mustHaveStayedInTheCopy();
+      let usedTypedEdits = false;
+      const runInCopy = async (extra?: string) => {
+        let beforeLocal = '';
+        const local = await runAI(cb, job, copy.appDir, extra, () => {
+          // Claude can leave part of a patch behind before hitting its limit.
+          readChange(cb, job, copy.dir);
+          beforeLocal = job.diff ?? '';
+        });
+        readChange(cb, job, copy.dir);
+        mustHaveStayedInTheCopy();
+        if (!local || job.diff !== beforeLocal || usedTypedEdits) return;
+        const calls = parseLocalCalls(local.firstReply);
+        if (!calls.length) return;
+        usedTypedEdits = true;
+        const controller = new AbortController();
+        typedEditRuns.set(job.id, controller);
+        job.log.push('The AI on this PC typed its edits, so EDEN is making them in the copy');
+        save();
+        try {
+          job.summary = await runLocalEdits({ ...local, appDir: copy.appDir, protect: cb.protect, calls, signal: controller.signal });
+          job.lastAiMessage = job.summary.slice(0, 400) || undefined;
+        } finally {
+          typedEditRuns.delete(job.id);
+        }
+        readChange(cb, job, copy.dir);
+        mustHaveStayedInTheCopy();
+      };
+      await runInCopy();
       let answerStatus = unrealAnswerStatus(job);
-      if (!answerStatus && !job.files?.length && !job.allowUnrealChanges && looksLikeAcknowledgement(job.lastAiMessage)) {
+      if (!answerStatus && !job.files?.length && !usedTypedEdits && !job.allowUnrealChanges && looksLikeAcknowledgement(job.lastAiMessage)) {
         // The AI only said "Understood" or made a plan: run it once more, telling it to edit the files this time.
         job.log.push('The AI replied without changing anything, so it is being asked once more to make the change');
         save();
         if (job.codex && !cliSignedIn('openai')) throw new Error(notSignedIn('codex'));
-        await runAI(cb, job, copy.appDir, MAKE_CHANGE_NOW);
-        readChange(cb, job, copy.dir);
-        mustHaveStayedInTheCopy();
+        await runInCopy(MAKE_CHANGE_NOW);
         answerStatus = unrealAnswerStatus(job);
         if (!answerStatus && !job.files?.length) throw new Error(NO_CHANGE_MESSAGE); // the raw AI text is left out on purpose
       }
@@ -899,7 +945,7 @@ function startNext() {
   const next = jobs.find((j) => j.status === 'queued');
   if (!next) return;
   // PC busy mode: queued updates wait until the PC has room (they start by themselves then).
-  const needsInternet = isOffline() && !localAgentModel();
+  const needsInternet = isOffline() && !next.local && !localAgentModel();
   if (pcBusy() || needsInternet) {
     if (!waitingForRoom) logActivity('info', needsInternet ? 'Code updates are waiting for the internet (no AI on this PC can do them).' : 'Code updates are waiting: the PC is busy right now.');
     waitingForRoom = true;
@@ -1078,8 +1124,7 @@ export function requestCodeUpdate(codebaseId: string, request: string, cardId?: 
   // Uses the saved sign-in check (it refreshes itself every so often) so adding to the queue is quick and never freezes the hub.
   const codex = codebaseAI(cb) === 'codex';
   if (codex && !cliSignedIn('openai')) throw new Error(notSignedIn('codex'));
-  if (!codex && local && !localAgentModel()) throw new Error('No AI on this PC can do code updates yet. Start Ollama (gpt-oss-20b or a coder model).');
-  if (!codex && !local && !isOffline() && !cliSignedIn('anthropic')) throw new Error(notSignedIn('claude'));
+  if (!codex && !local && !isOffline() && !providerUnavailable('anthropic') && !cliSignedIn('anthropic')) throw new Error(notSignedIn('claude'));
   // If another update is running, this one waits in the queue.
   const job: UpdateJob = { id: `upd-${Date.now().toString(36)}`, codebaseId: cb.id, request, cardId, local: local || undefined, status: 'queued', createdAt: now(), log: [] };
   if (codex) {
@@ -1397,6 +1442,7 @@ function updateRouteServices() {
   return {
     jobs, codebases, findCodebase, uncommittedNow, runBackup, requestCodeUpdate, addCodebase, setCodebaseSettings,
     currentHead, headNow: (cb: Codebase) => headNow(cb), packageNow: (cb: Codebase) => packageNow(cb), startProofAgain, stopProof,
+    canStopTypedEdits: (job: UpdateJob) => typedEditRuns.has(job.id), stopTypedEdits,
     save, startRetry, git, repoRoot, patchPaths, saveRestorePoint, applyPatch, recheckAfter, restoreFromPoint, now,
     ideaSet, generateIdeas, saveIdeas, findSameUpdate,
     get lastBackup() { return lastBackup; },
@@ -1414,4 +1460,4 @@ function updateRouteServices() {
 
 export type UpdateRouteServices = ReturnType<typeof updateRouteServices>;
 
-export const __codeUpdatesTest = { makeCopy, removeCopy, readChange, runCheck, runTests, findCodebase, repoRoot };
+export const __codeUpdatesTest = { makeCopy, removeCopy, readChange, runAI, runCheck, runTests, findCodebase, repoRoot };

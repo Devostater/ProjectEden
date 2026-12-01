@@ -36,6 +36,7 @@ function modelQueue(agent: Agent): string[] {
 
 // Ask one teammate something directly, using their own AI first and other connected ones after.
 import { isOffline, localModelFor, localModels, kindFor, fitsNow } from './offline';
+import { refreshOllamaModels } from './extraAI';
 import { knowledgeFor } from './knowledge';
 import { graphicsModelFor } from './graphics';
 import { devicesNote, showFromResult } from './teamDevices';
@@ -48,6 +49,7 @@ export async function askTeammate(
 ): Promise<{ text: string; provider: ProviderId; tokens: number; via?: string; notice?: string }> {
   const wanted = agent.model || defaultModel();
   const wantedProvider = providerFor(wanted);
+  if (isOffline() && !localModels().length) await refreshOllamaModels().catch(() => {});
   // `onlyModels` pins the AI (free-only rooms use Gemini only, never a paid fallback).
   // Offline: the local model that suits this teammate's job first, then any other model on this PC.
   const offlineFirst = (agent.localModel && localModels().includes(agent.localModel) && fitsNow(agent.localModel) ? agent.localModel : null) || localModelFor(kindFor(wanted, agent.role));

@@ -15,7 +15,8 @@ import { askTeammate } from './cardRunner';
 import { logActivity } from './activity';
 import { providerFor } from './providers';
 import { freeFallbacks } from './extraAI';
-import { aiPaused, onPauseChange } from './control';
+import { aiPaused, pausedForUsage, onPauseChange } from './control';
+import { isOffline } from './offline';
 import type { Agent } from './src/types/index';
 
 export interface NexusMessage {
@@ -63,6 +64,7 @@ interface Live {
   speaking: string;
   turnsLeft: number;
   stop: boolean;
+  free?: boolean; // a free-only room: a used-up plan does not stop it
   turnsTotal: number; // how many AI messages this discussion may use
   turnsDone: number; // finished turns, to estimate the time left
   workMs: number; // time spent on finished turns
@@ -75,7 +77,7 @@ const firstName = (a: Agent) => a.name.split(' ')[0];
 export const runningRooms = () => [...live.values()].filter((l) => l.running).length;
 // Pause AI stops every running discussion.
 onPauseChange((paused) => {
-  if (paused) for (const l of live.values()) l.stop = true;
+  if (paused) for (const l of live.values()) if (!(pausedForUsage() && l.free)) l.stop = true;
 });
 // Removes any leftover stage-direction lines (NEXT: / ASK: / DONE) so they never show in the chat.
 const stripDirections = (text: string) => text.replace(/^\s*\**(NEXT|ASK)\**\s*:.*$/gim, '').replace(/^\s*\**DONE\**\.?\s*$/gim, '').trim();
@@ -188,7 +190,7 @@ export function registerNexusRoutes(app: Express, getStore: () => NexusStore, sa
     if (!lead) return;
     const team = members(room).filter((a) => a.id !== lead.id);
     const roster = team.map((a) => `${firstName(a)} (${a.role})`).join(', ') || 'nobody else';
-    const state: Live = { running: true, speaking: '', turnsLeft: depth, stop: false, turnsTotal: depth, turnsDone: 0, workMs: 0, tokens: 0 };
+    const state: Live = { running: true, speaking: '', turnsLeft: depth, stop: false, free: room.freeOnly, turnsTotal: depth, turnsDone: 0, workMs: 0, tokens: 0 };
     live.set(room.id, state);
     logActivity('work', `Nexus (${room.name}): a discussion started (up to ${depth} AI messages${room.freeOnly ? ', free only' : ''}).`);
 
@@ -359,6 +361,18 @@ You are ${agent.name} (${agent.role}). Speak from your specialty. If one other m
     });
   });
 
+  // Rooms whose last message came in while the AI was paused: they start when it is resumed.
+  const waiting = new Map<string, () => void>();
+  onPauseChange((paused) => {
+    if (paused) return;
+    for (const [id, start] of [...waiting]) {
+      const room = findRoom(id);
+      if (liveOf(id).running) continue;
+      waiting.delete(id);
+      if (room?.messages.length) start();
+    }
+  });
+
   // The owner speaks. If the room is quiet this starts a discussion; if one is running, the members see
   // the message on their next turn.
   app.post('/api/nexus/message', (req, res) => {
@@ -369,18 +383,22 @@ You are ${agent.name} (${agent.role}). Speak from your specialty. If one other m
     if (!inRoom.length) return res.status(400).json({ error: 'This room has nobody in it. Add teammates in its settings.' });
     post(room, { role: 'user', author: 'You', text });
 
-    if (aiPaused()) {
-      post(room, { role: 'system', author: 'Nexus', text: 'The AI is paused, so nobody will reply. Resume it from the sidebar.' });
-      return res.json({ ok: true, paused: true });
-    }
-    if (!liveOf(room.id).running) {
+    const paused = aiPaused() && !(pausedForUsage() && (room.freeOnly || isOffline()));
+    if (!paused) waiting.delete(room.id);
+    if (!liveOf(room.id).running || paused) {
       const depth = DEPTHS[String(req.body?.depth)] || DEPTHS.normal;
       // Members named with @ speak first; otherwise the facilitator opens and chooses.
       const mentioned = [...text.matchAll(/@([\w-]+)/g)].map((m) => m[1].toLowerCase());
       const everyone = mentioned.includes('all') || mentioned.includes('team');
       const lead = facilitatorOf(room);
       const startWith = inRoom.filter((a) => a.id !== lead?.id && (everyone || mentioned.includes(firstName(a).toLowerCase())));
-      discuss(room, depth, startWith.slice(0, Math.max(1, depth - 1)));
+      const start = () => discuss(room, depth, startWith.slice(0, Math.max(1, depth - 1)));
+      if (paused) {
+        waiting.set(room.id, start);
+        post(room, { role: 'system', author: 'Nexus', text: 'The AI is paused. Your message is kept and the team starts on it when you press Resume AI (Activity, Pause AI).' });
+        return res.json({ ok: true, paused: true });
+      }
+      start();
     }
     res.json({ ok: true });
   });
@@ -396,6 +414,7 @@ You are ${agent.name} (${agent.role}). Speak from your specialty. If one other m
     if (!room) return res.status(404).json({ error: 'Room not found.' });
     if (liveOf(room.id).running) return res.status(409).json({ error: 'Stop the discussion before clearing the room.' });
     room.messages = [];
+    waiting.delete(room.id);
     save();
     res.json({ ok: true });
   });

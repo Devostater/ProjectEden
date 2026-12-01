@@ -73,6 +73,7 @@ test('update routes return a saved diff and enforce owner permissions and the ap
   };
   const unexpected = () => assert.fail('The rejected update must not call the update worker');
   let proofLaneBusy = false;
+  let typedEditsRunning = false;
   const services: UpdateRouteServices = {
     jobs: [job], codebases: [cb], findCodebase: id => id === cb.id ? cb : undefined,
     uncommittedNow: unexpected, runBackup: unexpected,
@@ -87,6 +88,13 @@ test('update routes return a saved diff and enforce owner permissions and the ap
     addCodebase: unexpected, save: unexpected, startRetry: unexpected, git: unexpected,
     currentHead: () => 'current', headNow: () => 'current', packageNow: unexpected,
     startProofAgain: unexpected, stopProof: () => false,
+    canStopTypedEdits: () => typedEditsRunning,
+    stopTypedEdits: (stopped) => {
+      assert.equal(stopped, job);
+      if (!typedEditsRunning) return false;
+      typedEditsRunning = false;
+      return true;
+    },
     repoRoot: unexpected, patchPaths: unexpected, saveRestorePoint: unexpected, applyPatch: unexpected,
     recheckAfter: unexpected, restoreFromPoint: unexpected, now: unexpected,
     ideaSet: unexpected, generateIdeas: unexpected, saveIdeas: unexpected, findSameUpdate: unexpected,
@@ -117,6 +125,13 @@ test('update routes return a saved diff and enforce owner permissions and the ap
   const post = (url: string, body: unknown, origin = base) => fetch(base + url, {
     method: 'POST', headers: { 'content-type': 'application/json', origin }, body: JSON.stringify(body),
   });
+  const stopUrl = '/api/updates/saved/stop';
+  assert.equal((await post(stopUrl, {})).status, 409);
+  typedEditsRunning = true;
+  assert.equal((await post(stopUrl, {}, 'https://example.test')).status, 403);
+  assert.equal((await (await fetch(base + '/api/updates')).json()).jobs[0].canStopTypedEdits, true);
+  assert.equal((await post(stopUrl, {})).status, 200);
+  assert.equal(typedEditsRunning, false);
   const settingsUrl = '/api/codebases/hub/settings';
   const deniedSettings = await post(settingsUrl, { ai: 'codex' }, 'https://example.test');
   assert.equal(deniedSettings.status, 403);
