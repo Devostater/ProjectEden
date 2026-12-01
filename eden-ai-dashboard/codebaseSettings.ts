@@ -62,6 +62,11 @@ export function followCodebaseAI(job: { codex?: boolean; local?: boolean; allowU
   }
 }
 
+// Who finishes an update after an AI's usage limit ran out: Codex first (it is made for this), then a model on this PC.
+export function limitTakeover(has: { codex: boolean; local: string | null }): 'codex' | 'local' | null {
+  return has.codex ? 'codex' : has.local ? 'local' : null;
+}
+
 export function notSignedIn(ai: CodeAI): string {
   return ai === 'codex'
     ? 'ChatGPT is not signed in, so Codex cannot make this change. Sign in to ChatGPT in Account → Connections first. It was not given to Claude.'
